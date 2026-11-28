@@ -133,7 +133,8 @@ still delivers directly; the policy seam belongs to `zeus_vm_exec` /
 
 ./zeus journal verify audit.jsonl --journal-key k.key --anchor audit.anchor
 ./zeus journal resolve --journal audit.jsonl --seq 7 \
-    --outcome aborted --reason "worker died before the effect"
+    --outcome aborted --reason "worker died before the effect" \
+    --journal-key k.key --journal-anchor audit.anchor
 ```
 
 ## Examples

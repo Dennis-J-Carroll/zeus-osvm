@@ -243,7 +243,8 @@ sanctioned repair is a resolve record, not hand-editing the file:
 
 ```bash
 ./zeus journal resolve --journal audit.jsonl --seq 7 \
-    --outcome aborted --reason "worker died before the effect"
+    --outcome aborted --reason "worker died before the effect" \
+    --journal-key k.key --journal-anchor audit.anchor
 ```
 
 `journal resolve` takes the same exclusive lock as a supervisor, appends a
