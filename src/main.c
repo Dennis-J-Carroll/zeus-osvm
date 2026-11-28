@@ -46,6 +46,8 @@ typedef struct {
     const char *in;
     const char *out;
     const char *journal;
+    const char *journal_key;
+    const char *journal_anchor;
     const char *save;
     const char *approve;
     const char *lineage;
@@ -66,21 +68,24 @@ static void usage(const char *prog) {
     fprintf(stderr, "  %s dis     <file.zeus>                Disassemble bytecode\n", prog);
     fprintf(stderr, "  %s run-asm <in.zasm> [options]        Assemble and run\n", prog);
     fprintf(stderr, "  %s approve <dossier> [--out F]        Approve the exact machine shown in a dossier\n", prog);
-    fprintf(stderr, "  %s deny    <dossier> [--journal F]   Kill a machine at its pending effect\n", prog);
-    fprintf(stderr, "  %s journal verify  <file> [--lineage ID] [--allow-legacy]\n", prog);
-    fprintf(stderr, "  %s journal resolve --journal F --seq N --outcome committed|aborted --reason TEXT\n", prog);
+    fprintf(stderr, "  %s deny    <dossier> [--journal F] [--journal-key F] [--journal-anchor F]\n", prog);
+    fprintf(stderr, "                                        Kill a machine at its pending effect\n");
+    fprintf(stderr, "  %s journal verify  <file> [--lineage ID] [--allow-legacy] [--journal-key F] [--anchor F]\n", prog);
+    fprintf(stderr, "  %s journal resolve --journal F --seq N --outcome committed|aborted --reason TEXT [--journal-key F] [--journal-anchor F]\n", prog);
     fprintf(stderr, "  %s jail    [--check] [--no-netns] [--no-seccomp] -- <cmd> [args]\n", prog);
     fprintf(stderr, "\nOptions:\n");
-    fprintf(stderr, "  --max-steps N   Stop after N instructions and leave the machine suspended\n");
-    fprintf(stderr, "  --journal F     Append-only JSONL audit log (intent before effect, commit after)\n");
-    fprintf(stderr, "  --save F        Snapshot the machine when it stops; with --ask, the parking file\n");
-    fprintf(stderr, "  --ask           Park the machine for approval before sensitive effects\n");
-    fprintf(stderr, "  --approve F     Approval file to check against the pending effect (implies --ask)\n");
-    fprintf(stderr, "  --allow-raw     Allow raw-socket effects (default: denied)\n");
-    fprintf(stderr, "  --allow-gap     Act when the journal and a dossier disagree on seq\n");
-    fprintf(stderr, "  --lineage ID    Continue an existing audit lineage\n");
+    fprintf(stderr, "  --max-steps N       Stop after N instructions and leave the machine suspended\n");
+    fprintf(stderr, "  --journal F         Append-only JSONL audit log (intent before effect, commit after)\n");
+    fprintf(stderr, "  --journal-key F     HMAC-SHA256 key file (regular file, >=32B, owner-only mode)\n");
+    fprintf(stderr, "  --journal-anchor F  Append-only rolling SHA-256 head anchor (requires --journal)\n");
+    fprintf(stderr, "  --save F            Snapshot the machine when it stops; with --ask, the parking file\n");
+    fprintf(stderr, "  --ask               Park the machine for approval before sensitive effects\n");
+    fprintf(stderr, "  --approve F         Approval file to check against the pending effect (implies --ask)\n");
+    fprintf(stderr, "  --allow-raw         Allow raw-socket effects (default: denied)\n");
+    fprintf(stderr, "  --allow-gap         Act when the journal and a dossier disagree on seq\n");
+    fprintf(stderr, "  --lineage ID        Continue an existing audit lineage\n");
     fprintf(stderr, "\nExit codes: 0 ok, 1 error, 3 parked for approval, 4 denied.\n");
-    fprintf(stderr, "A denial that cannot be journaled is exit 1, not 4.\n");
+    fprintf(stderr, "A denial that cannot be journaled or anchored is exit 1, not 4.\n");
 }
 
 static int parse_options(int argc, char **argv, int start, long default_steps, Options *o) {
@@ -98,6 +103,12 @@ static int parse_options(int argc, char **argv, int start, long default_steps, O
         } else if (strcmp(arg, "--journal") == 0) {
             if (++i >= argc) return -1;
             o->journal = argv[i];
+        } else if (strcmp(arg, "--journal-key") == 0) {
+            if (++i >= argc) return -1;
+            o->journal_key = argv[i];
+        } else if (strcmp(arg, "--journal-anchor") == 0) {
+            if (++i >= argc) return -1;
+            o->journal_anchor = argv[i];
         } else if (strcmp(arg, "--save") == 0) {
             if (++i >= argc) return -1;
             o->save = argv[i];
@@ -139,14 +150,15 @@ static void build_policy(const Options *o, bool gate, ZeusPolicy *policy) {
  * different audit chain. Later records (start, resolve) are allowed because
  * the recorded value is a chain position, not the current tail. */
 static bool snapshot_head_is_in_journal(const char *journal,
+                                        const ZeusJournalKey *key,
                                         const ZeusSnapshotMeta *meta) {
     if (!journal || !meta || meta->journal_head == 0) return true;
 
     bool found = false;
     char why[256];
     why[0] = '\0';
-    if (!zeus_journal_contains_head(journal, meta->journal_head, &found,
-                                    why, sizeof(why))) {
+    if (!zeus_journal_contains_head_ex(journal, key, meta->journal_head,
+                                       &found, why, sizeof(why))) {
         fprintf(stderr, "error: cannot verify journal head: %s\n", why);
         return false;
     }
@@ -166,6 +178,26 @@ static int run_machine(ZeusVM *vm, const Options *o,
                        const ZeusSnapshotMeta *meta) {
     bool gate = o->ask || o->approve != NULL;
 
+    if (o->journal_anchor && !o->journal) {
+        fprintf(stderr, "error: --journal-anchor requires --journal\n");
+        return ZEUS_EXIT_ERROR;
+    }
+    if (o->journal_key && !o->journal) {
+        fprintf(stderr, "error: --journal-key requires --journal\n");
+        return ZEUS_EXIT_ERROR;
+    }
+
+    ZeusJournalKey key;
+    const ZeusJournalKey *keyp = NULL;
+    if (o->journal_key) {
+        char kwhy[256];
+        if (!zeus_journal_key_load(o->journal_key, &key, kwhy, sizeof(kwhy))) {
+            fprintf(stderr, "error: %s\n", kwhy);
+            return ZEUS_EXIT_ERROR;
+        }
+        keyp = &key;
+    }
+
     /* Parse --approve once, before the machine runs and before the journal is
      * opened. A malformed approval is an operator error (exit 1), not a
      * refusal of the effect: treating it as a mismatch would kill a parked
@@ -176,12 +208,14 @@ static int run_machine(ZeusVM *vm, const Options *o,
         if (!zeus_approval_load(o->approve, &parsed)) {
             fprintf(stderr, "error: approval '%s' is unreadable or malformed\n",
                     o->approve);
+            if (keyp) zeus_journal_key_free(&key);
             return ZEUS_EXIT_ERROR;
         }
         if (o->lineage && strcmp(o->lineage, parsed.lineage) != 0) {
             fprintf(stderr,
                     "error: --lineage '%s' disagrees with approval lineage '%s'\n",
                     o->lineage, parsed.lineage);
+            if (keyp) zeus_journal_key_free(&key);
             return ZEUS_EXIT_ERROR;
         }
         approval = &parsed;
@@ -196,6 +230,7 @@ static int run_machine(ZeusVM *vm, const Options *o,
      * longer be resumed past. */
     if (gate && (!o->journal || !o->save)) {
         fprintf(stderr, "error: the approval gate needs --journal and --save\n");
+        if (keyp) zeus_journal_key_free(&key);
         return ZEUS_EXIT_ERROR;
     }
 
@@ -203,19 +238,21 @@ static int run_machine(ZeusVM *vm, const Options *o,
     build_policy(o, gate, &policy);
 
     ZeusSupervisor sup;
-    if (!zeus_supervisor_open(&sup, &policy, o->journal, lineage)) {
+    if (!zeus_supervisor_open_ex(&sup, &policy, o->journal, lineage,
+                                 keyp, o->journal_anchor)) {
         if (sup.journal_busy) {
             fprintf(stderr,
                     "error: journal '%s' is held by another supervisor\n",
                     o->journal);
         } else if (sup.journal_error[0]) {
-            fprintf(stderr, "error: journal is malformed: %s\n",
+            fprintf(stderr, "error: journal error: %s\n",
                     sup.journal_error);
         } else {
             fprintf(stderr, "error: cannot open supervisor");
             if (o->journal) fprintf(stderr, " (journal '%s')", o->journal);
             fprintf(stderr, "\n");
         }
+        if (keyp) zeus_journal_key_free(&key);
         return ZEUS_EXIT_ERROR;
     }
 
@@ -229,11 +266,13 @@ static int run_machine(ZeusVM *vm, const Options *o,
                 "refusing to replay an effect that may already have happened\n",
                 (unsigned long long)sup.ambiguous_seq);
         zeus_supervisor_close(&sup);
+        if (keyp) zeus_journal_key_free(&key);
         return ZEUS_EXIT_ERROR;
     }
 
-    if (!snapshot_head_is_in_journal(o->journal, meta)) {
+    if (!snapshot_head_is_in_journal(o->journal, keyp, meta)) {
         zeus_supervisor_close(&sup);
+        if (keyp) zeus_journal_key_free(&key);
         return ZEUS_EXIT_ERROR;
     }
 
@@ -263,12 +302,17 @@ static int run_machine(ZeusVM *vm, const Options *o,
             printf("approve:   zeus approve %s --out %s.seq%llu.approve\n",
                    sup.dossier_path, sup.dossier_path,
                    (unsigned long long)seq);
-            printf("resume:    zeus restore %s --journal %s --ask "
-                   "--approve %s.seq%llu.approve\n",
-                   sup.snapshot_path, o->journal, sup.dossier_path,
-                   (unsigned long long)seq);
-            printf("deny:      zeus deny %s --journal %s\n",
+            printf("resume:    zeus restore %s --journal %s",
+                   sup.snapshot_path, o->journal);
+            if (o->journal_key) printf(" --journal-key %s", o->journal_key);
+            if (o->journal_anchor) printf(" --journal-anchor %s", o->journal_anchor);
+            printf(" --ask --approve %s.seq%llu.approve\n",
+                   sup.dossier_path, (unsigned long long)seq);
+            printf("deny:      zeus deny %s --journal %s",
                    sup.dossier_path, o->journal);
+            if (o->journal_key) printf(" --journal-key %s", o->journal_key);
+            if (o->journal_anchor) printf(" --journal-anchor %s", o->journal_anchor);
+            printf("\n");
             rc = ZEUS_EXIT_ASK;
             break;
         }
@@ -291,9 +335,13 @@ static int run_machine(ZeusVM *vm, const Options *o,
             break;
 
         default:
-            fprintf(stderr, "vm error: %s (pc=%u, sp=%lld)\n",
-                    why[0] ? why : zeus_error_string(vm->error),
-                    vm->pc, (long long)vm->sp);
+            if (sup.anchor_failed) {
+                fprintf(stderr, "error: %s\n", why[0] ? why : "head unproven");
+            } else {
+                fprintf(stderr, "vm error: %s (pc=%u, sp=%lld)\n",
+                        why[0] ? why : zeus_error_string(vm->error),
+                        vm->pc, (long long)vm->sp);
+            }
             rc = ZEUS_EXIT_ERROR;
             break;
     }
@@ -312,6 +360,7 @@ static int run_machine(ZeusVM *vm, const Options *o,
     }
 
     zeus_supervisor_close(&sup);
+    if (keyp) zeus_journal_key_free(&key);
     return rc;
 }
 
@@ -485,42 +534,69 @@ static int cmd_approve(const char *dossier_path, const char *out_path) {
 }
 
 static int cmd_deny(const Options *o) {
+    if (o->journal_anchor && !o->journal) {
+        fprintf(stderr, "error: --journal-anchor requires --journal\n");
+        return ZEUS_EXIT_ERROR;
+    }
+    if (o->journal_key && !o->journal) {
+        fprintf(stderr, "error: --journal-key requires --journal\n");
+        return ZEUS_EXIT_ERROR;
+    }
+
+    ZeusJournalKey key;
+    const ZeusJournalKey *keyp = NULL;
+    if (o->journal_key) {
+        char kwhy[256];
+        if (!zeus_journal_key_load(o->journal_key, &key, kwhy, sizeof(kwhy))) {
+            fprintf(stderr, "error: %s\n", kwhy);
+            return ZEUS_EXIT_ERROR;
+        }
+        keyp = &key;
+    }
+
     /* Denial takes the dossier, not the snapshot: the dossier names the
      * lineage, sequence and digest, so the refusal is recorded in the same
      * audit chain as the approval would have been. */
     ZeusDossier d;
     if (!zeus_dossier_load(o->in, &d)) {
         fprintf(stderr, "error: cannot read dossier '%s'\n", o->in);
+        if (keyp) zeus_journal_key_free(&key);
         return ZEUS_EXIT_ERROR;
     }
     ZeusVM vm;
     uint64_t digest;
     ZeusSnapshotMeta meta;
     int rc = load_dossier_machine(&d, &vm, &digest, &meta);
-    if (rc != ZEUS_EXIT_OK) return rc;
+    if (rc != ZEUS_EXIT_OK) {
+        if (keyp) zeus_journal_key_free(&key);
+        return rc;
+    }
 
     ZeusPolicy policy;
     zeus_policy_init(&policy, ZEUS_PROFILE_DENY_ALL);
 
     ZeusSupervisor sup;
-    if (!zeus_supervisor_open(&sup, &policy, o->journal, d.lineage)) {
+    if (!zeus_supervisor_open_ex(&sup, &policy, o->journal, d.lineage,
+                                 keyp, o->journal_anchor)) {
         if (sup.journal_busy) {
             fprintf(stderr,
                     "error: journal '%s' is held by another supervisor\n",
                     o->journal);
         } else if (sup.journal_error[0]) {
-            fprintf(stderr, "error: journal is malformed: %s\n",
+            fprintf(stderr, "error: journal error: %s\n",
                     sup.journal_error);
         } else {
             fprintf(stderr, "error: cannot open supervisor\n");
         }
         zeus_vm_free(&vm);
+        if (keyp) zeus_journal_key_free(&key);
         return ZEUS_EXIT_ERROR;
     }
 
-    if (!snapshot_head_is_in_journal(o->journal, &meta)) {
+    if (!snapshot_head_is_in_journal(o->journal, keyp, &meta)) {
         zeus_supervisor_close(&sup);
         zeus_vm_free(&vm);
+        if (keyp) zeus_journal_key_free(&key);
         return ZEUS_EXIT_ERROR;
     }
 
@@ -536,6 +612,7 @@ static int cmd_deny(const Options *o) {
                     (unsigned long long)seq, (unsigned long long)d.seq);
             zeus_supervisor_close(&sup);
             zeus_vm_free(&vm);
+            if (keyp) zeus_journal_key_free(&key);
             return ZEUS_EXIT_ERROR;
         }
         fprintf(stderr,
@@ -556,6 +633,12 @@ static int cmd_deny(const Options *o) {
         printf("denied %s seq %llu (digest 0x%016llx); machine killed\n",
                zeus_effect_name(kind),
                (unsigned long long)seq, (unsigned long long)digest);
+    } else if (sup.anchor_failed) {
+        fprintf(stderr,
+                "error: head unproven: denied %s seq %llu (digest 0x%016llx) "
+                "was journaled but anchor append failed\n",
+                zeus_effect_name(kind),
+                (unsigned long long)seq, (unsigned long long)digest);
     } else {
         fprintf(stderr,
                 "error: denied %s seq %llu (digest 0x%016llx) but the denial "
@@ -567,6 +650,7 @@ static int cmd_deny(const Options *o) {
 
     zeus_supervisor_close(&sup);
     zeus_vm_free(&vm);
+    if (keyp) zeus_journal_key_free(&key);
     return journaled ? ZEUS_EXIT_DENIED : ZEUS_EXIT_ERROR;
 }
 
@@ -645,6 +729,8 @@ static int cmd_journal(int argc, char **argv) {
     if (strcmp(argv[0], "verify") == 0) {
         const char *file = NULL;
         const char *lineage = NULL;
+        const char *key_path = NULL;
+        const char *anchor_path = NULL;
         bool allow_legacy = false;
 
         for (int i = 1; i < argc; i++) {
@@ -654,6 +740,19 @@ static int cmd_journal(int argc, char **argv) {
                     return ZEUS_EXIT_ERROR;
                 }
                 lineage = argv[i];
+            } else if (strcmp(argv[i], "--journal-key") == 0) {
+                if (++i >= argc) {
+                    fprintf(stderr, "error: --journal-key needs a path\n");
+                    return ZEUS_EXIT_ERROR;
+                }
+                key_path = argv[i];
+            } else if (strcmp(argv[i], "--anchor") == 0 ||
+                       strcmp(argv[i], "--journal-anchor") == 0) {
+                if (++i >= argc) {
+                    fprintf(stderr, "error: %s needs a path\n", argv[i - 1]);
+                    return ZEUS_EXIT_ERROR;
+                }
+                anchor_path = argv[i];
             } else if (strcmp(argv[i], "--allow-legacy") == 0) {
                 allow_legacy = true;
             } else if (!file) {
@@ -668,19 +767,36 @@ static int cmd_journal(int argc, char **argv) {
             return ZEUS_EXIT_ERROR;
         }
 
+        ZeusJournalKey key;
+        const ZeusJournalKey *keyp = NULL;
+        if (key_path) {
+            char kwhy[256];
+            if (!zeus_journal_key_load(key_path, &key, kwhy, sizeof(kwhy))) {
+                fprintf(stderr, "error: %s\n", kwhy);
+                return ZEUS_EXIT_ERROR;
+            }
+            keyp = &key;
+        }
+
         ZeusJournalVerify v;
-        if (!zeus_journal_verify(file, lineage, allow_legacy, &v)) {
+        bool ok = zeus_journal_verify_ex(file, lineage, allow_legacy,
+                                         keyp, anchor_path, &v);
+        if (keyp) zeus_journal_key_free(&key);
+        if (!ok) {
             /* All scan failures already name the offending line. */
             fprintf(stderr, "journal verify: %s\n", v.reason);
             return ZEUS_EXIT_ERROR;
         }
         if (v.legacy) {
             printf("journal verify: ok (%llu records; legacy records present, "
-                   "chain unverified)\n",
-                   (unsigned long long)v.records);
+                   "chain unverified%s)\n",
+                   (unsigned long long)v.records,
+                   v.anchored ? ", anchor verified" : "");
         } else {
-            printf("journal verify: ok (%llu records, chain verified)\n",
-                   (unsigned long long)v.records);
+            printf("journal verify: ok (%llu records, chain verified%s%s)\n",
+                   (unsigned long long)v.records,
+                   v.keyed ? ", mac verified" : "",
+                   v.anchored ? ", anchor verified" : "");
         }
         return ZEUS_EXIT_OK;
     }
@@ -689,6 +805,8 @@ static int cmd_journal(int argc, char **argv) {
         const char *journal = NULL;
         const char *outcome = NULL;
         const char *reason = NULL;
+        const char *key_path = NULL;
+        const char *anchor_path = NULL;
         uint64_t seq = 0;
         bool have_seq = false;
 
@@ -699,6 +817,19 @@ static int cmd_journal(int argc, char **argv) {
                     return ZEUS_EXIT_ERROR;
                 }
                 journal = argv[i];
+            } else if (strcmp(argv[i], "--journal-key") == 0) {
+                if (++i >= argc) {
+                    fprintf(stderr, "error: --journal-key needs a path\n");
+                    return ZEUS_EXIT_ERROR;
+                }
+                key_path = argv[i];
+            } else if (strcmp(argv[i], "--journal-anchor") == 0 ||
+                       strcmp(argv[i], "--anchor") == 0) {
+                if (++i >= argc) {
+                    fprintf(stderr, "error: %s needs a path\n", argv[i - 1]);
+                    return ZEUS_EXIT_ERROR;
+                }
+                anchor_path = argv[i];
             } else if (strcmp(argv[i], "--outcome") == 0) {
                 if (++i >= argc) {
                     fprintf(stderr, "error: --outcome needs a value\n");
@@ -738,9 +869,22 @@ static int cmd_journal(int argc, char **argv) {
             return ZEUS_EXIT_ERROR;
         }
 
+        ZeusJournalKey key;
+        const ZeusJournalKey *keyp = NULL;
+        if (key_path) {
+            char kwhy[256];
+            if (!zeus_journal_key_load(key_path, &key, kwhy, sizeof(kwhy))) {
+                fprintf(stderr, "error: %s\n", kwhy);
+                return ZEUS_EXIT_ERROR;
+            }
+            keyp = &key;
+        }
+
         char why[256];
-        if (!zeus_journal_resolve(journal, seq, outcome, reason,
-                                  why, sizeof(why))) {
+        bool ok = zeus_journal_resolve_ex(journal, seq, outcome, reason,
+                                          keyp, anchor_path, why, sizeof(why));
+        if (keyp) zeus_journal_key_free(&key);
+        if (!ok) {
             fprintf(stderr, "error: journal resolve: %s\n", why);
             return ZEUS_EXIT_ERROR;
         }

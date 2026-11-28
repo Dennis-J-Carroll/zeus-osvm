@@ -114,18 +114,56 @@ static bool journal_write(ZeusSupervisor *s, const char *line) {
     int n = snprintf(buf, sizeof(buf), "{\"prev\":\"%016llx\",%s",
                      (unsigned long long)s->head_hash, line + 1);
     if (n < 0 || (size_t)n >= sizeof(buf)) return false;
-    if (!zeus_journal_append_fd(fd, buf, (size_t)n)) return false;
 
-    s->head_hash = zeus_journal_hash(buf, (size_t)n);
+    char signed_buf[ZEUS_JOURNAL_LINE_MAX];
+    const char *to_write = buf;
+    size_t write_len = (size_t)n;
+    if (s->have_key) {
+        if (!zeus_journal_sign_record(buf, (size_t)n, &s->key,
+                                      signed_buf, sizeof(signed_buf),
+                                      &write_len)) {
+            return false;
+        }
+        to_write = signed_buf;
+    }
+
+    if (!zeus_journal_append_fd(fd, to_write, write_len)) return false;
+
+    s->head_hash = zeus_journal_hash(to_write, write_len);
+    zeus_journal_head_step(s->head_sha256, to_write, write_len);
+    s->record_count++;
+    return true;
+}
+
+static bool supervisor_anchor(ZeusSupervisor *s) {
+    if (!s || s->anchor_fd < 0 || !s->journal) return true;
+    if (s->record_count <= s->anchor_count) return true;
+
+    const ZeusJournalKey *key = s->have_key ? &s->key : NULL;
+    if (!zeus_anchor_append_fd(s->anchor_fd, s->anchor_head,
+                               s->record_count, s->seq, s->lineage_id,
+                               s->head_sha256, key)) {
+        s->anchor_failed = true;
+        return false;
+    }
+    s->anchor_count = s->record_count;
     return true;
 }
 
 static bool journal_start(ZeusSupervisor *s) {
     char line[512];
-    snprintf(line, sizeof(line),
-             "{\"seq\":0,\"event\":\"start\",\"machine\":\"%s\","
-             "\"lineage\":\"%s\",\"raw\":%d}",
-             s->machine_id, s->lineage_id, s->policy.allow_raw ? 1 : 0);
+    if (s->have_key) {
+        snprintf(line, sizeof(line),
+                 "{\"seq\":0,\"event\":\"start\",\"machine\":\"%s\","
+                 "\"lineage\":\"%s\",\"key_id\":\"%s\",\"raw\":%d}",
+                 s->machine_id, s->lineage_id, s->key.key_id,
+                 s->policy.allow_raw ? 1 : 0);
+    } else {
+        snprintf(line, sizeof(line),
+                 "{\"seq\":0,\"event\":\"start\",\"machine\":\"%s\","
+                 "\"lineage\":\"%s\",\"raw\":%d}",
+                 s->machine_id, s->lineage_id, s->policy.allow_raw ? 1 : 0);
+    }
     return journal_write(s, line);
 }
 
@@ -209,8 +247,9 @@ static bool deny_effect(ZeusSupervisor *s, ZeusVM *vm, uint64_t seq,
                         const char *reason) {
     bool journaled = journal_deny(s, seq, eff, digest, reason);
     if (journaled) s->seq = seq;
+    bool anchored = journaled ? supervisor_anchor(s) : false;
     zeus_vm_cancel_effect(vm, ZEUS_ERR_EFFECT);
-    return journaled;
+    return journaled && anchored;
 }
 
 static bool parse_u64_span(const char *s, uint64_t *out, const char **endp) {
@@ -484,28 +523,55 @@ bool zeus_approval_write(const ZeusDossier *d, const char *path) {
 void zeus_supervisor_init(ZeusSupervisor *s) {
     if (!s) return;
     memset(s, 0, sizeof(*s));
+    s->anchor_fd = -1;
     make_id(s->machine_id);
     make_id(s->lineage_id);
     zeus_policy_init(&s->policy, ZEUS_PROFILE_DENY_ALL);
 }
 
-bool zeus_supervisor_open(ZeusSupervisor *s, const ZeusPolicy *policy,
-                          const char *journal_path, const char *lineage) {
+bool zeus_supervisor_open_ex(ZeusSupervisor *s, const ZeusPolicy *policy,
+                             const char *journal_path, const char *lineage,
+                             const ZeusJournalKey *key,
+                             const char *anchor_path) {
     if (!s) return false;
 
     zeus_supervisor_init(s);
     if (policy) s->policy = *policy;
 
     if (lineage && *lineage) {
-        if (!zeus_valid_id(lineage)) return false;
+        if (!zeus_valid_id(lineage)) {
+            snprintf(s->journal_error, sizeof(s->journal_error),
+                     "invalid lineage id");
+            return false;
+        }
         snprintf(s->lineage_id, sizeof(s->lineage_id), "%s", lineage);
+    }
+
+    if (anchor_path && !journal_path) {
+        snprintf(s->journal_error, sizeof(s->journal_error),
+                 "--journal-anchor requires --journal");
+        return false;
+    }
+
+    if (key) {
+        if (key->len < ZEUS_JOURNAL_KEY_MIN || key->len > ZEUS_JOURNAL_KEY_MAX) {
+            snprintf(s->journal_error, sizeof(s->journal_error),
+                     "invalid journal key");
+            return false;
+        }
+        s->key = *key;
+        s->have_key = true;
     }
 
     if (!journal_path) return true;
 
     /* Append, never truncate: the audit trail outlives the process. */
     int fd = open(journal_path, O_RDWR | O_CREAT | O_APPEND, 0666);
-    if (fd < 0) return false;
+    if (fd < 0) {
+        zeus_journal_key_free(&s->key);
+        s->have_key = false;
+        return false;
+    }
 
     /* The lock is taken before the counter is scanned: two supervisors could
      * otherwise read the same last seq and mint the same number. A second
@@ -514,21 +580,28 @@ bool zeus_supervisor_open(ZeusSupervisor *s, const ZeusPolicy *policy,
     if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
         s->journal_busy = true;
         close(fd);
+        zeus_journal_key_free(&s->key);
+        s->have_key = false;
         return false;
     }
 
     ZeusJournalScan sc;
     char why[256];
-    if (!zeus_journal_scan(journal_path, s->lineage_id, &sc,
-                           why, sizeof(why))) {
+    if (!zeus_journal_scan_ex(journal_path, s->lineage_id,
+                              s->have_key ? &s->key : NULL,
+                              &sc, why, sizeof(why))) {
         snprintf(s->journal_error, sizeof(s->journal_error), "%s", why);
         close(fd);
+        zeus_journal_key_free(&s->key);
+        s->have_key = false;
         return false;
     }
     s->seq = sc.max_seq;
     s->ambiguous = sc.ambiguous;
     s->ambiguous_seq = sc.ambiguous_seq;
     s->head_hash = sc.head_hash;
+    s->record_count = sc.records;
+    memcpy(s->head_sha256, sc.head_sha256, ZEUS_SHA256_LEN);
     s->chain_unverified = sc.chain_unverified;
     if (sc.chain_unverified) {
         fprintf(stderr,
@@ -536,9 +609,73 @@ bool zeus_supervisor_open(ZeusSupervisor *s, const ZeusPolicy *policy,
                 "chain unverified\n", journal_path);
     }
 
+    if (anchor_path) {
+        int afd = open(anchor_path, O_RDWR | O_CREAT | O_APPEND, 0666);
+        if (afd < 0) {
+            snprintf(s->journal_error, sizeof(s->journal_error),
+                     "cannot open anchor '%s'", anchor_path);
+            close(fd);
+            zeus_journal_key_free(&s->key);
+            s->have_key = false;
+            return false;
+        }
+        ZeusAnchorScan asc;
+        if (!zeus_anchor_scan(anchor_path, s->have_key ? &s->key : NULL,
+                              &asc, why, sizeof(why))) {
+            snprintf(s->journal_error, sizeof(s->journal_error), "%s", why);
+            close(afd);
+            close(fd);
+            zeus_journal_key_free(&s->key);
+            s->have_key = false;
+            return false;
+        }
+        if (asc.records > 0) {
+            if (asc.last_count > sc.records) {
+                snprintf(s->journal_error, sizeof(s->journal_error),
+                         "journal truncated relative to anchor "
+                         "(journal %llu < anchor %llu)",
+                         (unsigned long long)sc.records,
+                         (unsigned long long)asc.last_count);
+                close(afd);
+                close(fd);
+                zeus_journal_key_free(&s->key);
+                s->have_key = false;
+                return false;
+            }
+            if (!sc.ambiguous && asc.last_count < sc.records) {
+                snprintf(s->journal_error, sizeof(s->journal_error),
+                         "anchor behind journal (journal %llu > anchor %llu)",
+                         (unsigned long long)sc.records,
+                         (unsigned long long)asc.last_count);
+                close(afd);
+                close(fd);
+                zeus_journal_key_free(&s->key);
+                s->have_key = false;
+                return false;
+            }
+            if (asc.last_count == sc.records &&
+                !zeus_consttime_eq(asc.last_head, sc.head_sha256,
+                                   ZEUS_SHA256_LEN)) {
+                snprintf(s->journal_error, sizeof(s->journal_error),
+                         "journal tail disagrees with anchor head");
+                close(afd);
+                close(fd);
+                zeus_journal_key_free(&s->key);
+                s->have_key = false;
+                return false;
+            }
+        }
+        s->anchor_fd = afd;
+        memcpy(s->anchor_head, asc.chain_head, ZEUS_SHA256_LEN);
+        s->anchor_count = asc.last_count;
+    }
+
     s->journal = fdopen(fd, "a");
     if (!s->journal) {
+        if (s->anchor_fd >= 0) { close(s->anchor_fd); s->anchor_fd = -1; }
         close(fd);
+        zeus_journal_key_free(&s->key);
+        s->have_key = false;
         return false;
     }
 
@@ -546,18 +683,38 @@ bool zeus_supervisor_open(ZeusSupervisor *s, const ZeusPolicy *policy,
      * make the next retry look clean and replay an effect that may already
      * have happened. Refusing without writing keeps the evidence. */
     if (!s->ambiguous && !journal_start(s)) {
+        if (s->anchor_fd >= 0) { close(s->anchor_fd); s->anchor_fd = -1; }
         fclose(s->journal);
         s->journal = NULL;
+        zeus_journal_key_free(&s->key);
+        s->have_key = false;
         return false;
     }
     return true;
 }
 
+bool zeus_supervisor_open(ZeusSupervisor *s, const ZeusPolicy *policy,
+                          const char *journal_path, const char *lineage) {
+    return zeus_supervisor_open_ex(s, policy, journal_path, lineage, NULL, NULL);
+}
+
 void zeus_supervisor_close(ZeusSupervisor *s) {
     if (!s) return;
+    if (s->anchor_fd >= 0) {
+        if (!s->anchor_failed && !s->ambiguous && s->journal &&
+            s->record_count > s->anchor_count) {
+            (void)supervisor_anchor(s);
+        }
+        close(s->anchor_fd);
+        s->anchor_fd = -1;
+    }
     if (s->journal) {
         fclose(s->journal);
         s->journal = NULL;
+    }
+    if (s->have_key) {
+        zeus_journal_key_free(&s->key);
+        s->have_key = false;
     }
 }
 
@@ -660,6 +817,11 @@ ZeusDriveResult zeus_supervisor_drive(ZeusSupervisor *s, ZeusVM *vm,
 
     while (vm->running) {
         if (max_steps >= 0 && steps >= max_steps) {
+            if (!supervisor_anchor(s)) {
+                set_why(why, why_len,
+                        "head unproven: failed to append anchor record");
+                return ZEUS_DRIVE_FAILED;
+            }
             return ZEUS_DRIVE_STEP_LIMIT;
         }
 
@@ -671,6 +833,13 @@ ZeusDriveResult zeus_supervisor_drive(ZeusSupervisor *s, ZeusVM *vm,
             if (zeus_policy_check(&s->policy, &eff) != ZEUS_POLICY_ALLOW) {
                 const char *reason = zeus_policy_reason(&s->policy, &eff);
                 if (!deny_effect(s, vm, seq, &eff, digest, reason)) {
+                    if (s->anchor_failed) {
+                        set_why(why, why_len,
+                                "head unproven: policy denied %s (%s) and was "
+                                "journaled, but anchor append failed",
+                                zeus_effect_name(eff.kind), reason);
+                        return ZEUS_DRIVE_FAILED;
+                    }
                     set_why(why, why_len,
                             "policy denied %s (%s) but the denial could not be "
                             "journaled", zeus_effect_name(eff.kind), reason);
@@ -686,6 +855,15 @@ ZeusDriveResult zeus_supervisor_drive(ZeusSupervisor *s, ZeusVM *vm,
                     if (!zeus_approval_binds(&s->approval, s, vm, &eff)) {
                         if (!deny_effect(s, vm, seq, &eff, digest,
                                          "approval_mismatch")) {
+                            if (s->anchor_failed) {
+                                set_why(why, why_len,
+                                        "head unproven: approval mismatch for "
+                                        "%s seq %llu was journaled, but anchor "
+                                        "append failed",
+                                        zeus_effect_name(eff.kind),
+                                        (unsigned long long)seq);
+                                return ZEUS_DRIVE_FAILED;
+                            }
                             set_why(why, why_len,
                                     "approval does not match %s seq %llu but "
                                     "the denial could not be journaled",
@@ -720,6 +898,12 @@ ZeusDriveResult zeus_supervisor_drive(ZeusSupervisor *s, ZeusVM *vm,
                      * resolve records from invalidating a parked machine. */
                     if (!journal_park(s, seq, &eff, digest)) {
                         set_why(why, why_len, "journal write failed");
+                        return ZEUS_DRIVE_FAILED;
+                    }
+                    if (!supervisor_anchor(s)) {
+                        set_why(why, why_len,
+                                "head unproven: park was journaled but anchor "
+                                "append failed");
                         return ZEUS_DRIVE_FAILED;
                     }
                     if (zeus_vm_snapshot_bound_ex(vm, s->snapshot_path,
@@ -759,8 +943,22 @@ ZeusDriveResult zeus_supervisor_drive(ZeusSupervisor *s, ZeusVM *vm,
             }
             s->seq = seq;
 
+            if (!supervisor_anchor(s)) {
+                set_why(why, why_len,
+                        "head unproven: commit seq %llu was journaled but "
+                        "anchor append failed",
+                        (unsigned long long)seq);
+                return ZEUS_DRIVE_FAILED;
+            }
+
             if (err != ZEUS_OK) {
-                journal_halt(s, vm, "effect_failed");
+                (void)journal_halt(s, vm, "effect_failed");
+                if (!supervisor_anchor(s)) {
+                    set_why(why, why_len,
+                            "head unproven: effect %s failed and anchor append "
+                            "failed", zeus_effect_name(eff.kind));
+                    return ZEUS_DRIVE_FAILED;
+                }
                 set_why(why, why_len, "effect %s failed",
                         zeus_effect_name(eff.kind));
                 return ZEUS_DRIVE_FAILED;
@@ -769,7 +967,13 @@ ZeusDriveResult zeus_supervisor_drive(ZeusSupervisor *s, ZeusVM *vm,
             ZeusEffect eff;
             ZeusError err = zeus_vm_exec(vm, &eff);
             if (err != ZEUS_OK) {
-                journal_halt(s, vm, "vm_error");
+                (void)journal_halt(s, vm, "vm_error");
+                if (!supervisor_anchor(s)) {
+                    set_why(why, why_len,
+                            "head unproven: %s (pc=%u) and anchor append failed",
+                            zeus_error_string(err), vm->pc);
+                    return ZEUS_DRIVE_FAILED;
+                }
                 set_why(why, why_len, "%s (pc=%u)", zeus_error_string(err), vm->pc);
                 return ZEUS_DRIVE_FAILED;
             }
@@ -777,6 +981,14 @@ ZeusDriveResult zeus_supervisor_drive(ZeusSupervisor *s, ZeusVM *vm,
         }
     }
 
-    journal_halt(s, vm, "halted");
+    if (!journal_halt(s, vm, "halted")) {
+        set_why(why, why_len, "journal write failed at halt");
+        return ZEUS_DRIVE_FAILED;
+    }
+    if (!supervisor_anchor(s)) {
+        set_why(why, why_len,
+                "head unproven: halt was journaled but anchor append failed");
+        return ZEUS_DRIVE_FAILED;
+    }
     return ZEUS_DRIVE_HALTED;
 }

@@ -8,6 +8,7 @@
 #include "vm.h"
 #include "policy.h"
 #include "snapshot.h"
+#include "sha256.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,12 +29,35 @@ extern "C" {
  * silently attempted twice.
  */
 
-#define ZEUS_ID_LEN   33      /* 32 hex chars + NUL */
-#define ZEUS_PATH_LEN 1024
+#define ZEUS_ID_LEN          33    /* 32 hex chars + NUL */
+#define ZEUS_KEY_ID_LEN      17    /* 16 hex chars + NUL */
+#define ZEUS_PATH_LEN        1024
+#define ZEUS_JOURNAL_KEY_MIN 32u
+#define ZEUS_JOURNAL_KEY_MAX 4096u
 
 /* The one audit-id rule, shared by the supervisor and the journal parser:
  * exactly 32 hex characters (0-9, a-f, A-F). */
 bool zeus_valid_id(const char *s);
+
+/* HMAC-SHA256 journal key and its 64-bit hash-prefix identity. */
+typedef struct {
+    uint8_t bytes[ZEUS_JOURNAL_KEY_MAX];
+    size_t  len;
+    char    key_id[ZEUS_KEY_ID_LEN];
+} ZeusJournalKey;
+
+/* Load a key file for keyed journals/anchors. The file must be a regular file
+ * (not a symlink or special file), at least 32 bytes (max 4096 bytes), and
+ * must not have group or world permission bits set (mode & 0077 == 0). */
+bool zeus_journal_key_load(const char *path, ZeusJournalKey *out,
+                           char *why, size_t why_len);
+
+/* Initialize a key directly from raw bytes (32..4096 bytes). */
+bool zeus_journal_key_from_bytes(const uint8_t *bytes, size_t len,
+                                 ZeusJournalKey *out);
+
+/* Zero key material in memory. */
+void zeus_journal_key_free(ZeusJournalKey *key);
 
 typedef enum {
     ZEUS_DRIVE_HALTED = 0,     /* program halted cleanly */
@@ -63,12 +87,15 @@ typedef struct {
 } ZeusApproval;
 
 /* Result of `zeus journal verify`. `line` is the first divergent record (0
- * when the chain is clean). A legacy journal is structurally valid but its
- * chain cannot be verified; --allow-legacy turns that into a warning. */
+ * when the chain is clean or an anchor mismatch occurred). A legacy journal is
+ * structurally valid but its chain cannot be verified; --allow-legacy turns
+ * that into a warning (keyed journals still require --journal-key). */
 typedef struct {
     uint64_t line;
     uint64_t records;
     bool legacy;
+    bool keyed;
+    bool anchored;
     char reason[256];
 } ZeusJournalVerify;
 
@@ -82,9 +109,19 @@ typedef struct {
     bool ambiguous;            /* journal ends in an unmatched intent */
     uint64_t ambiguous_seq;
     uint64_t head_hash;        /* FNV-1a of the last journal record */
+    uint64_t record_count;     /* total records in the journal */
+    uint8_t  head_sha256[ZEUS_SHA256_LEN]; /* rolling SHA-256 journal head */
     bool chain_unverified;     /* journal has legacy records without prev */
     char journal_error[256];   /* why open refused, when it was not the lock */
     bool ask;                  /* park instead of delivering sensitive effects */
+
+    bool have_key;             /* HMAC-SHA256 key active */
+    ZeusJournalKey key;
+
+    int anchor_fd;             /* >= 0 when --journal-anchor is active */
+    uint8_t anchor_head[ZEUS_SHA256_LEN]; /* SHA-256 of last anchor record */
+    uint64_t anchor_count;     /* journal count recorded in last anchor */
+    bool anchor_failed;        /* anchor append failed ("head unproven") */
 
     bool have_approval;        /* an approval is bound to the next effect */
     ZeusApproval approval;     /* parsed once; the file is never re-read */
@@ -100,6 +137,13 @@ void zeus_supervisor_init(ZeusSupervisor *s);
  * `journal_path` NULL disables auditing (accounting stays in memory). */
 bool zeus_supervisor_open(ZeusSupervisor *s, const ZeusPolicy *policy,
                           const char *journal_path, const char *lineage);
+
+/* Open a supervisor with optional HMAC key and head-anchor file.
+ * `anchor_path` requires a non-NULL `journal_path`. */
+bool zeus_supervisor_open_ex(ZeusSupervisor *s, const ZeusPolicy *policy,
+                             const char *journal_path, const char *lineage,
+                             const ZeusJournalKey *key,
+                             const char *anchor_path);
 
 void zeus_supervisor_close(ZeusSupervisor *s);
 
@@ -128,9 +172,10 @@ ZeusDriveResult zeus_supervisor_drive(ZeusSupervisor *s, ZeusVM *vm,
  * the machine at the seam. The effect is never delivered, so a denied program
  * cannot ignore the refusal and continue. A recorded refusal spends its
  * sequence number, so a denied effect can never later be approved under the
- * same seq. Returns whether the refusal reached the journal; the effect is
- * cancelled and the machine halted either way, and an unrecorded refusal does
- * not advance the counter (the journal's last committed number stays true). */
+ * same seq. Returns whether the refusal reached the journal (and anchor, when
+ * active); the effect is cancelled and the machine halted either way, and an
+ * unrecorded refusal does not advance the counter. Check `s->anchor_failed`
+ * to tell an anchor failure ("head unproven") from an unrecorded denial. */
 bool zeus_supervisor_deny(ZeusSupervisor *s, ZeusVM *vm, const char *reason);
 
 /* Dossier / approval files. Approval is keyed by (lineage, seq, digest) and is
@@ -162,6 +207,11 @@ bool zeus_snapshot_matches_dossier(const ZeusSnapshotMeta *m,
 bool zeus_journal_verify(const char *path, const char *lineage,
                          bool allow_legacy, ZeusJournalVerify *out);
 
+/* Extended verify supporting keyed MACs (`key`) and head anchor (`anchor_path`). */
+bool zeus_journal_verify_ex(const char *path, const char *lineage,
+                            bool allow_legacy, const ZeusJournalKey *key,
+                            const char *anchor_path, ZeusJournalVerify *out);
+
 /* Close an open intent: appends a `resolve` record under the same exclusive
  * lock, spending `seq`. Refuses when there is no open intent at `seq` or when
  * more than one lineage has one. */
@@ -169,11 +219,31 @@ bool zeus_journal_resolve(const char *path, uint64_t seq,
                           const char *outcome, const char *reason,
                           char *why, size_t why_len);
 
+/* Extended resolve supporting keyed MACs and head anchor update under the
+ * journal lock. */
+bool zeus_journal_resolve_ex(const char *path, uint64_t seq,
+                             const char *outcome, const char *reason,
+                             const ZeusJournalKey *key,
+                             const char *anchor_path,
+                             char *why, size_t why_len);
+
 /* True only when `head` occurs in the journal's hash chain. Snapshot writes
  * record the head at the park record; restore and deny use this to refuse a
  * machine parked against a different journal. `head` 0 means unbound. */
 bool zeus_journal_contains_head(const char *path, uint64_t head, bool *found,
                                 char *why, size_t why_len);
+
+/* Keyed variant for checking snapshot head binding against a keyed journal. */
+bool zeus_journal_contains_head_ex(const char *path, const ZeusJournalKey *key,
+                                   uint64_t head, bool *found,
+                                   char *why, size_t why_len);
+
+/* Parse one JSONL journal line and emit its canonical serialization (fixed
+ * field order, domain-separated, `mac` excluded). Exposed for round-trip tests
+ * and tools that inspect canonical record representations. */
+bool zeus_journal_canonicalize_json(const char *line, size_t len,
+                                    char *out, size_t cap, size_t *out_len,
+                                    char *why, size_t why_len);
 
 #ifdef __cplusplus
 }

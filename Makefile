@@ -7,7 +7,7 @@ LDFLAGS ?=
 # CFLAGS so it survives `make check`'s sanitizer override.
 DEPFLAGS := -MMD -MP
 
-SRCS := src/zeus.c src/isa.c src/bytecode.c src/vm.c src/net.c src/snapshot.c src/policy.c src/supervisor.c src/journal.c src/jail.c src/asm.c src/disasm.c src/main.c
+SRCS := src/zeus.c src/isa.c src/bytecode.c src/vm.c src/net.c src/snapshot.c src/policy.c src/sha256.c src/supervisor.c src/journal.c src/jail.c src/asm.c src/disasm.c src/main.c
 OBJS := $(SRCS:.c=.o)
 DEPS := $(OBJS:.o=.d)
 LIB_OBJS := $(filter-out src/main.o,$(OBJS))
@@ -40,14 +40,18 @@ test: $(TARGET)
 	$(CC) $(CFLAGS) -o tests/test_safety tests/test_safety.c $(LIB_OBJS) $(LDFLAGS)
 	$(CC) $(CFLAGS) -o tests/test_snapshot tests/test_snapshot.c $(LIB_OBJS) $(LDFLAGS)
 	$(CC) $(CFLAGS) -o tests/test_guard tests/test_guard.c $(LIB_OBJS) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o tests/test_journal_crypto tests/test_journal_crypto.c $(LIB_OBJS) $(LDFLAGS)
 	./tests/test_vm
 	./tests/test_asm
 	./tests/test_safety
 	./tests/test_snapshot
 	./tests/test_guard
+	./tests/test_journal_crypto
 	bash tests/test_ask.sh < /dev/null
+	bash tests/test_journal_crypto.sh < /dev/null
 	bash tests/deny_transcript.sh < /dev/null > /dev/null
 	bash tests/journal_transcript.sh < /dev/null > /dev/null
+	bash tests/journal_crypto_transcript.sh < /dev/null > /dev/null
 
 # Full test suite under ASan + UBSan, then a normal rebuild.
 check:
@@ -66,5 +70,5 @@ smoke: all
 
 clean:
 	rm -f $(OBJS) $(DEPS) $(TARGET) zasm zdis
-	rm -f tests/test_vm tests/test_asm tests/test_safety tests/test_snapshot tests/test_guard
+	rm -f tests/test_vm tests/test_asm tests/test_safety tests/test_snapshot tests/test_guard tests/test_journal_crypto
 	rm -f examples/*.zeus

@@ -78,10 +78,11 @@ zeus asm     <in.zasm> <out.zeus>      # assemble source -> bytecode
 zeus dis     <file.zeus>               # disassemble bytecode -> instructions
 zeus run-asm <in.zasm> [options]       # assemble in memory and run immediately
 zeus approve <dossier> [--out F]       # approve the exact pending effect
-zeus deny    <dossier> [--journal F]   # kill a machine at its pending effect
-zeus journal verify  <file> [--lineage ID] [--allow-legacy]
-                                       # walk the audit hash chain
-zeus journal resolve --journal F --seq N --outcome committed|aborted --reason TEXT
+zeus deny    <dossier> [--journal F] [--journal-key F] [--journal-anchor F]
+                                       # kill a machine at its pending effect
+zeus journal verify  <file> [--lineage ID] [--allow-legacy] [--journal-key F] [--anchor F]
+                                       # walk the audit hash chain / MAC / anchor
+zeus journal resolve --journal F --seq N --outcome committed|aborted --reason TEXT [--journal-key F] [--journal-anchor F]
                                        # close an open intent under the lock
 zeus jail    [--check] -- <cmd> [args] # namespaces + uid drop + seccomp
 ```
@@ -91,16 +92,18 @@ zeus jail    [--check] -- <cmd> [args] # namespaces + uid drop + seccomp
 
 Options for `run`, `restore` and `run-asm`:
 
-| Option          | Meaning                                                          |
-|-----------------|------------------------------------------------------------------|
-| `--max-steps N` | Execute at most N instructions, then stop with the machine live   |
-| `--journal F`   | Append-only JSONL audit log (intent before effect, commit after)  |
-| `--save F`      | Write a snapshot to F when it stops; with `--ask`, the parking file|
-| `--ask`         | Park before sensitive effects and write a dossier                 |
-| `--approve F`   | Approval file checked against the pending effect; implies `--ask`  |
-| `--allow-raw`   | Allow `RAW_*` effects (default: denied)                           |
-| `--allow-gap`   | Act when the journal and a dossier disagree on `seq`             |
-| `--lineage ID`  | Continue an existing audit lineage                                |
+| Option               | Meaning                                                          |
+|----------------------|------------------------------------------------------------------|
+| `--max-steps N`      | Execute at most N instructions, then stop with the machine live  |
+| `--journal F`        | Append-only JSONL audit log (intent before effect, commit after) |
+| `--journal-key F`    | HMAC-SHA256 key file (regular file, >=32B, owner-only mode)      |
+| `--journal-anchor F` | Append-only rolling SHA-256 head anchor (requires `--journal`)   |
+| `--save F`           | Write a snapshot to F when it stops; with `--ask`, the parking file |
+| `--ask`              | Park before sensitive effects and write a dossier                |
+| `--approve F`        | Approval file checked against the pending effect; implies `--ask`|
+| `--allow-raw`        | Allow `RAW_*` effects (default: denied)                          |
+| `--allow-gap`        | Act when the journal and a dossier disagree on `seq`             |
+| `--lineage ID`       | Continue an existing audit lineage                               |
 
 ### 3.1 Suspend and resume
 
@@ -210,14 +213,29 @@ record silently skipped.
 ./zeus journal verify audit.jsonl                 # 0 clean, 1 broken
 ./zeus journal verify audit.jsonl --lineage ID    # sequence checks for one chain
 ./zeus journal verify old.jsonl --allow-legacy    # accept a chain without prev
+./zeus journal verify audit.jsonl --journal-key k.key --anchor audit.anchor
 ```
 
 `journal verify` walks the hash chain and the per-lineage sequence accounting,
-prints the first divergent line and what broke, and exits 1 on a break. The
-chain proves ordering and continuity: an edit to the last record has no
-successor whose `prev` could disagree, so verify cannot detect one. A
-legacy journal is refused unless `--allow-legacy` is given; with it, verify
-exits 0 but still reports the chain as unverified.
+prints the first divergent line and what broke, and exits 1 on a break. On an
+unkeyed, unanchored journal, the FNV-1a `prev` chain proves ordering and
+continuity against accidental corruption, but an attacker with write access can
+recompute `prev` or edit/truncate the tail.
+
+For cryptographic tamper evidence (full adversary model and honest limits in
+`docs/journal-threat-model.md`), pass `--journal-key F` (HMAC-SHA256 per-record
+MAC over a canonical field serialization; `F` must be a regular file of 32–4096
+bytes with no group/world permission bits) and/or `--journal-anchor F` (an
+append-only rolling SHA-256 head anchor written under the same exclusive journal
+lock after every `commit`, `resolve`, `deny`, `park`, `halt`, or step-limit
+pause). Keyed journals refuse to open, resolve, or verify without
+`--journal-key` (even with `--allow-legacy`), wrong keys report `key mismatch`,
+an anchor append failure fails closed with exit 1 and `head unproven`, and
+`journal verify --anchor F` distinguishes mid-chain edits, wrong anchors
+(lineage/seq mismatch), truncation, stale anchors behind the journal, and tail
+edits (head mismatch). A legacy journal without `prev` is refused unless
+`--allow-legacy` is given; with it, verify exits 0 but still reports the chain
+as unverified.
 
 A crash between `intent` and `commit` leaves an ambiguous journal. The
 sanctioned repair is a resolve record, not hand-editing the file:
