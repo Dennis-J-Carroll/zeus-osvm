@@ -38,12 +38,13 @@ own bytecode, has its own assembler/disassembler, and — the whole point — ex
 
 ## 2. Build & install
 
-From the repo root (`/home/dennisjcarroll/Desktop/cc_zone/zeus`):
+From the repo root:
 
 ```bash
 make            # builds zeus, zasm, zdis
-make test       # 4/4 + 3/3 + 12/12 + 14/14 + 19/19 units, then the
-                # 66-check approval, 23-check deny and 20-check journal proofs
+make test       # 4/4 + 3/3 + 12/12 + 14/14 + 19/19 + 8/8 units, then the
+                # 66-check approval, 31-check keyed/anchor, 23-check deny
+                # and 20-check journal proofs
 make check      # same suite under ASan + UBSan, then a normal rebuild
 make smoke      # full end-to-end check against every example
 make clean      # remove binaries, *.o, examples/*.zeus, zasm/zdis wrappers

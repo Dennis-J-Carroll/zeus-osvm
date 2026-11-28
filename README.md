@@ -2,7 +2,7 @@
 
 ![Zeus_osVM logo](assets/logo.jpg)
 
-A fun, educational stack-based virtual machine written in C, designed for experimenting with networking concepts — with a suspendable machine, a default-deny effect policy and a hash-chained audit journal.
+A fun, educational stack-based virtual machine written in C, designed for experimenting with networking concepts — with a suspendable machine, a default-deny effect policy and an HMAC-keyed, anchor-verified audit journal.
 
 ## Features
 
@@ -10,7 +10,7 @@ A fun, educational stack-based virtual machine written in C, designed for experi
 - Suspendable machines: `zeus save` / `zeus restore` snapshot the entire ~132 KiB machine, pending effect and all
 - First-class socket opcodes: `SOCK_TCP`, `SOCK_UDP`, `BIND`, `LISTEN`, `ACCEPT`, `CONNECT`, `SEND`, `RECV`, `CLOSE`
 - Raw packet opcodes: `RAW_ALLOC`, `RAW_FREE`, `RAW_SET_PROTO`, `RAW_SET_DST`, `RAW_SET_SRC`, `RAW_SET_PAYLOAD`, `RAW_SEND`, `RAW_RECV`
-- Safety layer: default-deny effect policy, append-only hash-chained audit journal (`zeus journal verify` / `resolve`), `--ask` / `--approve` approval gate, and a Linux `zeus jail` (namespaces, uid drop, seccomp)
+- Safety layer: default-deny effect policy, append-only audit journal with HMAC-SHA256 per-record MACs and a rolling SHA-256 head anchor (`zeus journal verify` / `resolve`), `--ask` / `--approve` approval gate, and a Linux `zeus jail` (namespaces, uid drop, seccomp)
 - `mo/`, a Python spec runner that judges agent behaviour against a `.zspec` and returns `FULFILLED`, `BOLTED` or `CONDEMNED`
 - Small assembler (`zasm`) and disassembler (`zdis`)
 - Example programs including an echo server, HTTP server, and raw ping
@@ -27,6 +27,13 @@ This produces `zeus`, `zasm`, and `zdis`.
 
 Full usage guide — CLI, assembly language, complete opcode reference, worked
 examples, and networking — in [`docs/USAGE.md`](docs/USAGE.md).
+
+Journal design and its honest limits:
+[`docs/journal-threat-model.md`](docs/journal-threat-model.md). Captured CLI
+proofs: [`docs/journal-transcript.md`](docs/journal-transcript.md) (unkeyed
+chain), [`docs/journal-crypto-transcript.md`](docs/journal-crypto-transcript.md)
+(keyed MACs and anchors) and [`docs/deny-transcript.md`](docs/deny-transcript.md)
+(deny outcomes).
 
 ## Quick Start
 
@@ -87,8 +94,18 @@ still delivers directly; the policy seam belongs to `zeus_vm_exec` /
   refused open writes nothing, so the unmatched intent is never erased. Every
   record chains to the previous one, so `zeus journal verify` names the first
   divergent record: the line whose `prev` no longer matches its predecessor.
-  An edit to the last record has no successor to check it, so the chain proves
-  ordering and continuity, not the final record's contents.
+  That chain alone only orders records: FNV-1a is unkeyed, so a forged chain
+  still verifies, and an edit to the tail has no successor to check it.
+  `--journal-key F` closes the first gap by adding an HMAC-SHA256 `mac` to
+  every record, so any edit fails at its own line even when the FNV chain is
+  recomputed; a keyed journal opened without its key is an error, never a
+  silent downgrade. `--journal-anchor F` closes the second by appending a
+  rolling SHA-256 head under the journal lock, so
+  `zeus journal verify --anchor F` catches tail edits, truncation and a stale
+  anchor. Keyless journals still open with a warning and remain ordering-only.
+  See [`docs/journal-threat-model.md`](docs/journal-threat-model.md) for what
+  this does and does not prove; security rests on key and anchor custody, not
+  on the hash alone.
   `zeus journal resolve` closes an unmatched intent under the
   same lock instead of hand-editing the file. Malformed records, over-long
   lines and duplicate/regressed sequences fail loudly, never silently skipped.
@@ -108,11 +125,13 @@ still delivers directly; the policy seam belongs to `zeus_vm_exec` /
   filter that refuses raw sockets.
 
 ```bash
-./zeus run-asm prog.zasm --ask --save m.zsnap --journal audit.jsonl
+./zeus run-asm prog.zasm --ask --save m.zsnap \
+    --journal audit.jsonl --journal-key k.key --journal-anchor audit.anchor
 ./zeus approve m.zsnap.dossier
-./zeus restore m.zsnap --approve m.zsnap.dossier.approve --journal audit.jsonl
+./zeus restore m.zsnap --approve m.zsnap.dossier.approve \
+    --journal audit.jsonl --journal-key k.key --journal-anchor audit.anchor
 
-./zeus journal verify audit.jsonl
+./zeus journal verify audit.jsonl --journal-key k.key --anchor audit.anchor
 ./zeus journal resolve --journal audit.jsonl --seq 7 \
     --outcome aborted --reason "worker died before the effect"
 ```
@@ -133,10 +152,11 @@ still delivers directly; the policy seam belongs to `zeus_vm_exec` /
 make test
 ```
 
-That is 4/4 VM, 3/3 assembler, 12/12 safety, 14/14 snapshot and 19/19
-protection unit tests, then the 66-check approval flow, the 23-check deny
-proof and the 20-check journal-integrity proof. `make check` reruns the same
-suite under ASan + UBSan.
+That is 4/4 VM, 3/3 assembler, 12/12 safety, 14/14 snapshot, 19/19 protection
+and 8/8 journal-crypto unit groups, then the 66-check approval flow, the
+31-check keyed/anchored journal CLI suite, the 23-check deny proof and the
+20-check journal-integrity proof. `make check` reruns the same suite under
+ASan + UBSan, including the SHA-256/HMAC code.
 
 ## Architecture
 
